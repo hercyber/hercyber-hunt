@@ -7,7 +7,7 @@ const base = new URL("./py/", import.meta.url).href;
 // What boot.py needs from JavaScript. Live lookups are on only where the page may reach other sites (?live).
 self.hunt = {
   live: new URL(self.location.href).searchParams.has("live"),
-  grab: async (url, ms) => { try { const r = await plain(url, { signal: AbortSignal.timeout(ms), credentials: "omit", referrerPolicy: "no-referrer" }); return [r.status, await r.text()]; } catch { return [0, ""]; } },
+  grab: async (url, ms) => { try { const r = await plain(url, { signal: AbortSignal.timeout(ms), credentials: "omit", ...(url.includes("/dns-query?") ? { headers: { accept: "application/dns-json" } } : {}), referrerPolicy: "no-referrer" }); return [r.status, await r.text()]; } catch { return [0, ""]; } },
   changed: () => save(),
 };
 
@@ -32,10 +32,24 @@ const store = async (mode, use) => {
   try { return await new Promise((ok, no) => { const t = db.transaction("files", mode), q = use(t.objectStore("files")); t.oncomplete = () => ok(q.result); t.onerror = t.onabort = () => no(t.error); }); } finally { db.close(); }
 };
 
+// On the public website the work belongs to one tab (?visit). The next person at the same computer starts empty.
+const asked = new URL(self.location.href).searchParams, KEPT = "hunt.db", mine = asked.has("visit") ? `visit ${asked.get("visit")}` : KEPT;
+const others = self.BroadcastChannel && new BroadcastChannel("hercyber-hunt");
+if (others) others.onmessage = () => { if (handle) save(); };
+let slot = asked.has("keep") ? KEPT : mine;
+async function saved_work() {
+  const old = await store("readonly", (s) => s.get(slot)).catch(() => null);
+  if (slot === KEPT || old) return old;
+  const first = asked.has("moved") ? await store("readonly", (s) => s.get(KEPT)).catch(() => null) : null;
+  await store("readwrite", (s) => { s.delete(KEPT); return s.delete(IDBKeyRange.bound("visit ", "visit ~")); }).catch(() => {});
+  others?.postMessage("saved work was cleared"); // tabs that are still open save theirs again
+  return first;
+}
+
 let py, handle;
 let saved = true;
 async function save() {
-  try { const copy = py.FS.readFile(DB); await store("readwrite", (s) => s.put(copy, "hunt.db")); if (!saved) postMessage({ saved: (saved = true) }); }
+  try { const copy = py.FS.readFile(DB); await store("readwrite", (s) => s.put(copy, slot)); if (!saved) postMessage({ saved: (saved = true) }); }
   catch { if (saved) postMessage({ saved: (saved = false) }); }
 }
 
@@ -50,7 +64,7 @@ async function start() {
   py = await loadPyodide({ indexURL: base, stdLibURL: EMPTY, env: { HOME: "/home/pyodide", PYTHONPATH: "/lib/python3.14" }, fsInit: (FS) => { write(FS, "/lib/python3.14", lib); write(FS, "/site", site); write(FS, "", compiled); FS.writeFile("/site/pydantic_core/_pydantic_core.cpython-314-wasm32-emscripten.so", new Uint8Array(core)); } });
   py.FS.mkdirTree("/data");
   if (live) py.unpackArchive(engine, "zip", { extractDir: "/site" });
-  const old = await store("readonly", (s) => s.get("hunt.db")).catch(() => null);
+  const old = await saved_work();
   if (old) py.FS.writeFile(DB, old);
   postMessage({ starting: true });
   await py.runPythonAsync("import sys; sys.dont_write_bytecode = False; sys.path.insert(0, '/site'); import boot; await boot.start()");
@@ -67,6 +81,8 @@ const started = start().catch((e) => { postMessage({ failed: String(e?.message ?
 
 let queue = started; // one request at a time, in order
 self.onmessage = ({ data: q }) => {
+  if ("keep" in q) { queue = queue.then(async () => { slot = q.keep ? KEPT : mine; await store("readwrite", (s) => s.delete(q.keep ? mine : KEPT)).catch(() => {}); await save(); }); return; }
+  if (q.clear) { queue = queue.then(async () => { await store("readwrite", (s) => { s.delete(KEPT); return s.delete(mine); }).catch(() => {}); postMessage({ cleared: true }); }); return; }
   queue = queue.then(async () => {
     try {
       const r = await handle(q.method, q.path, q.type, q.body), [status, type, name, body] = r.toJs();
