@@ -4,10 +4,19 @@ import { loadPyodide } from "./py/pyodide.mjs";
 const DB = "/data/hunt.db";
 const base = new URL("./py/", import.meta.url).href;
 
+// The only sites that the engine may ask, and the most that it reads from one answer.
+const SOURCES = new Set(["dns.google", "security.cloudflare-dns.com", "rdap.org", "crt.sh", "api.certspotter.com", "internetdb.shodan.io", "api.first.org", "raw.githubusercontent.com"]), MOST = 25_000_000;
+async function limited(r) {
+  const parts = [], from = r.body?.getReader(); let size = 0;
+  if (!from) return "";
+  for (;;) { const { done, value } = await from.read(); if (done) break; size += value.byteLength; if (size > MOST) { from.cancel(); throw new Error("too large"); } parts.push(value); }
+  return new Blob(parts).text();
+}
+
 // What boot.py needs from JavaScript. Live lookups are on only where the page may reach other sites (?live).
 self.hunt = {
   live: new URL(self.location.href).searchParams.has("live"),
-  grab: async (url, ms) => { try { const r = await plain(url, { signal: AbortSignal.timeout(ms), credentials: "omit", ...(url.includes("/dns-query?") ? { headers: { accept: "application/dns-json" } } : {}), referrerPolicy: "no-referrer" }); return [r.status, await r.text()]; } catch { return [0, ""]; } },
+  grab: async (url, ms) => { try { if (!SOURCES.has(new URL(url).host) || !url.startsWith("https://")) return [0, ""]; const r = await plain(url, { signal: AbortSignal.timeout(ms), credentials: "omit", ...(url.includes("/dns-query?") ? { headers: { accept: "application/dns-json" } } : {}), referrerPolicy: "no-referrer" }); return [r.status, await limited(r)]; } catch { return [0, ""]; } },
   changed: () => save(),
 };
 
